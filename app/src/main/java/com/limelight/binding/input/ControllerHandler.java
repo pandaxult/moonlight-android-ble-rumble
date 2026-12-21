@@ -124,6 +124,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
     private final VibratorManager deviceVibratorManager;
     private final SensorManager deviceSensorManager;
     private final SceManager sceManager;
+    private GameSirBleRumble gameSirBleRumble;
     private final Handler mainThreadHandler;
     private final HandlerThread backgroundHandlerThread;
     private final Handler backgroundThreadHandler;
@@ -290,6 +291,9 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         }
 
         deviceVibrator.cancel();
+        if (gameSirBleRumble != null) {
+            gameSirBleRumble.close();
+        }
     }
 
     public void destroy() {
@@ -763,6 +767,18 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                 }
                 else if (deviceVibrator.hasVibrator()) {
                     context.vibrator = deviceVibrator;
+                }
+            }
+
+            if (context.vibratorManager == null && context.vibrator == null) {
+                if (GameSirBleRumble.isGameSirController(dev)
+                        || (GameSirBleRumble.isCompanionHidModeController(dev)
+                                && GameSirBleRumble.hasPairedGameSirBleDevice(activityContext))) {
+                    context.useGameSirBleRumble = true;
+                    if (gameSirBleRumble == null) {
+                        gameSirBleRumble = new GameSirBleRumble();
+                    }
+                    gameSirBleRumble.connect(activityContext);
                 }
             }
         }
@@ -2201,6 +2217,10 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
                     vibrated = true;
                     rumbleSingleVibrator(deviceContext.vibrator, deviceContext.lowFreqMotor, deviceContext.highFreqMotor);
                 }
+                else if (deviceContext.useGameSirBleRumble && gameSirBleRumble != null) {
+                    vibrated = true;
+                    gameSirBleRumble.rumble(deviceContext.lowFreqMotor, deviceContext.highFreqMotor);
+                }
             }
         }
 
@@ -3120,6 +3140,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
         public VibratorManager vibratorManager;
         public Vibrator vibrator;
         public boolean quadVibrators;
+        public boolean useGameSirBleRumble;
         public short lowFreqMotor, highFreqMotor;
         public short leftTriggerMotor, rightTriggerMotor;
 
@@ -3341,7 +3362,7 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             }
 
             // We can perform basic rumble with any vibrator
-            if (vibrator != null) {
+            if (vibrator != null || vibratorManager != null || useGameSirBleRumble) {
                 capabilities |= MoonBridge.LI_CCAP_RUMBLE;
             }
 

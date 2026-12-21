@@ -1,0 +1,97 @@
+# GameSir G8+ Non-Root / Zero-Shizuku BLE GATT Rumble & Hardware Config Guide
+
+This branch (`feat/gamesir-ble-only`) implements **100% Shizuku-free, non-root** Bluetooth rumble and hardware configuration for the **GameSir G8+** on Android devices whose kernels lack Linux force-feedback support (`CONFIG_INPUT_FF_MEMLESS` / `CONFIG_SONY_FF`), such as the **Samsung Galaxy Tab S6 Lite (`SM-P613`, Android 14)**.
+
+> **Verified hardware & firmware:**
+> - **Host device:** Samsung Galaxy Tab S6 Lite (`SM-P613`, Android 14 / SDK 34)
+> - **Controller:** GameSir G8+ — Bluetooth firmware **v2.12**
+> - **Dependencies added:** **None** (uses only standard Android BLE GATT APIs + `BLUETOOTH_CONNECT` runtime permission on Android 12+; preserves `minSdk 21`).
+
+---
+
+## 1. Why Native Android Rumble Fails on Affected Devices
+
+When an Android vendor builds its kernel without `CONFIG_INPUT_FF_MEMLESS` (and `CONFIG_SONY_FF`), Android's `InputDevice.getVibrator().hasVibrator()` always returns `false` for external Bluetooth/USB gamepads. Standard apps have no OS input-pipeline path to drive rumble motors.
+
+## 2. How Dual-BT Companion Routing Works (Zero Shizuku Even in PS4 Mode)
+
+The GameSir G8+ supports two independent Bluetooth links simultaneously:
+1. **PS4 / Switch Classic BT HID (`Wireless Controller` / `Pro Controller`):** Appears to Android as the sole gamepad `InputDevice`, providing **analog triggers + gyroscope**.
+2. **GameSir BLE GATT companion (`GameSir-G8+`):** Remains reachable over BLE GATT (`TRANSPORT_LE`) without appearing as a second gamepad `InputDevice`.
+
+When a user pairs **both** `GameSir-G8+` (BLE) and `Wireless Controller` (PS4 mode) in Android Bluetooth settings:
+- `GameSirBleRumble.hasPairedGameSirBleDevice(context)` detects the bonded/connected `GameSir-G8+` BLE device.
+- `ControllerHandler` routes rumble requests for the PS4/Switch `InputDevice` directly over BLE GATT — giving **analog triggers + gyro + rumble over Bluetooth** with **zero root, zero Shizuku, and zero PC/Windows driver changes**.
+
+---
+
+## 3. BLE GATT Protocol Reference (GameSir G8+, Firmware v2.12)
+
+### GATT Service & Characteristics
+| Role | UUID |
+|---|---|
+| Service | `00008650-0000-1000-8000-00805f9b34fb` |
+| Write (`WRITE_TYPE_NO_RESPONSE`) | `0000865f-0000-1000-8000-00805f9b34fb` |
+| Notify (fallback write + CCCD `0x2902`) | `00008655-0000-1000-8000-00805f9b34fb` |
+
+### Immediate Rumble Packet (`0x04`, 9 bytes, no checksum)
+```text
+[ 0x04, lgStr, lgDur, rgStr, rgDur, ltStr, ltDur, rtStr, rtDur ]
+```
+- `lgStr` / `rgStr`: `0..255` left/right grip motor strength.
+- `lgDur` / `rgDur`: `1` while rumbling, `0` to stop.
+- Keepalive: re-send every **180 ms** while non-zero; send `[0x04, 0, 0, 0, 0, 0, 0, 0, 0]` to stop cleanly.
+
+### Non-Linear ERM Rumble Curve (`mapRumbleIntensity`)
+Low raw rumble amplitudes from PC games often stall ERM motors due to static friction. Non-zero 16-bit Moonlight motor values (`1..65535`) are mapped via:
+```java
+double norm = raw / 65535.0;
+int out = (int) Math.round(42.0 + Math.pow(norm, 0.65) * (255.0 - 42.0));
+```
+`0` stays `0`; subtle effects start reliably around `42/255` while preserving full dynamic range up to `255`.
+
+### Hardware Config Commands (Checksummed)
+Every configuration command ends with an **8-bit checksum** equal to the sum of bytes `0..N-2` (`(byte) sum`).
+
+| Feature | Command Bytes | Notes |
+|---|---|---|
+| **Vibration Intensity Ceiling** (`0x25 0x01 0x0D`) | `[37, 1, 13, 1, lg, lt, 0, 0, rg, rt, 0, 0, sum]` | Values are **`0..100`%** (`level * 25` for `0/4..4/4`), **not** `0..4`. Stored in controller flash across modes — leave at **`4/4` (100%)** for full game dynamic range. |
+| **Joystick & Trigger Deadzones** (`0x07`) | `[7, type, 6, 1, val, sum]` | `type`: `1`=LJS inner, `2`=RJS inner, `3`=LJS outer, `4`=RJS outer, `5`=LT front, `6`=RT front, `7`=LT back, `8`=RT back. `val`: `0..100`. |
+| **Trigger Hair-Trigger / Quick Mode** (`0x21`) | `[33, 1, lt, rt, sum]` | `1` = Quick Mode ON, `2` = OFF. |
+| **Button Layout** (`0x1E`) | `[30, mode, sum]` | `16` = Xbox (`A/B/X/Y`), `4` = Switch (`B/A/Y/X`). |
+| **Back Buttons `L4` / `R4` Mapping** (`0x1F`) | `[31, 1, keyId, to1, to2, sum]` | `keyId`: `1`=L4, `2`=R4. Unmapped: `to1=0, to2=0xFF`. Single key: `to1=code, to2=0`. 2-key combo: `to1=code1, to2=code2` (max 2 simultaneous keys). |
+
+---
+
+## 4. Minimal Integration Guide (for Other Moonlight / Android Forks)
+
+To port **BLE rumble only** (without even needing the UI tester), you only need 1 standalone class and ~25 lines of hooks:
+
+1. **Copy `GameSirBleRumble.java`** (`app/src/main/java/com/limelight/binding/input/GameSirBleRumble.java`) — zero external dependencies.
+2. **Declare Bluetooth permissions** in `AndroidManifest.xml`:
+   ```xml
+   <uses-permission android:name="android.permission.BLUETOOTH" android:maxSdkVersion="30" />
+   <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+   ```
+3. **Request `BLUETOOTH_CONNECT` at runtime** on Android 12+ (`Build.VERSION.SDK_INT >= Build.VERSION_CODES.S`) in your entry Activity (`PcView.java`).
+4. **Hook into `ControllerHandler.java`:**
+   - When `context.vibratorManager == null && context.vibrator == null`, check:
+     ```java
+     if (GameSirBleRumble.isGameSirController(dev)
+             || (GameSirBleRumble.isCompanionHidModeController(dev)
+                     && GameSirBleRumble.hasPairedGameSirBleDevice(activityContext))) {
+         context.useGameSirBleRumble = true;
+         gameSirBleRumble.connect(activityContext);
+     }
+     ```
+   - Advertise `MoonBridge.LI_CCAP_RUMBLE` when `useGameSirBleRumble` is `true`.
+   - In `handleRumble(...)`, forward `lowFreqMotor` / `highFreqMotor` to `gameSirBleRumble.rumble(...)`.
+   - Call `gameSirBleRumble.close()` in `stop()`.
+5. **(Optional) Add `ControllerTestActivity.java`** + preference entry in `preferences.xml` / `StreamSettings.java` for the built-in **Controller & GameSir G8+ Control Center** (live BLE status & reconnect, amplitude & LT/RT trigger rumble tester, hardware vibration/deadzone/hair-trigger/layout/L4-R4 controls, and animated live gamepad visual tester).
+
+---
+
+## 5. Related Branches
+
+- **`feat/gamesir-ble-only` (this branch):** Pure Android BLE GATT implementation, zero Shizuku dependencies.
+- **`feat/gamesir-ble-and-shizuku-hid-rumble` (PR `ClassicOldSong/moonlight-android#629`):** Same BLE-first engine plus an optional Shizuku `BluetoothHidHost` fallback (with master switch) for standard DS4 / Nintendo Switch Pro controllers and DS4 RGB LED.

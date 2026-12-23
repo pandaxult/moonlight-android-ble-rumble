@@ -23,6 +23,19 @@ When a user pairs **both** `GameSir-G8+` (BLE) and `Wireless Controller` (PS4 mo
 - `GameSirBleRumble.hasPairedGameSirBleDevice(context)` detects the bonded/connected `GameSir-G8+` BLE device.
 - `ControllerHandler` routes rumble requests for the PS4/Switch `InputDevice` directly over BLE GATT — giving **analog triggers + gyro + rumble over Bluetooth** with **zero root, zero Shizuku, and zero PC/Windows driver changes**.
 
+### Measured Bluetooth Input Latency (SM-P613, Android 14, Firmware v2.12)
+Measured via unbuffered `MotionEvent` timestamps (`requestUnbufferedDispatch`) and Android's Bluetooth stack (`onConnectionUpdated` / `dumpsys bluetooth_manager`):
+
+| Mode | Transport | Measured Polling Rate | Avg / Min Interval | Notes |
+|---|---|---|---|---|
+| **PS4 Mode (Blue LED — Recommended)** | Classic BT BR/EDR HID + BLE Companion | **~150–155 Hz** | **7–8 ms** (min **4 ms**) | **~5.5× lower input latency** than Android mode; full analog triggers + gyro + zero-Shizuku BLE rumble. |
+| **Android Mode (Yellow LED)** | BLE HOGP (`0x3537:0x1108`) | **~27 Hz** | **~37 ms** | Default Android LE interval starts at 45–48.75 ms. Even when `CONNECTION_PRIORITY_HIGH` (`15 ms`) or privileged `requestLeConnectionUpdate(6,6,0)` (`7.5 ms`) is accepted by Android, G8+ firmware `v2.12` sends an L2CAP parameter update overriding the link back to **18.75 ms (`interval=15`)**, emitting 1 HID report every 2 events (`37.5 ms`). |
+
+> **Implementation best practices included in `GameSirBleRumble.java`:**
+> - **Do not enable CCCD notifications on `00008655`** if unused (avoids extra BLE packets competing with HID traffic).
+> - **Dispatch rumble asynchronously** on a dedicated `HandlerThread` with deduplication and ~30 Hz coalescing (immediate zero-stop) so rapid game rumble updates never saturate the BLE L2CAP TX window or block input/network threads.
+> - **Keep BLE Companion balanced (`lowLatencyInput=false`) in PS4/Switch mode** so Classic BT HID retains full radio priority, and only request `CONNECTION_PRIORITY_HIGH` when `GameSir-G8+` is the active BLE HOGP gamepad.
+
 ---
 
 ## 3. BLE GATT Protocol Reference (GameSir G8+, Firmware v2.12)

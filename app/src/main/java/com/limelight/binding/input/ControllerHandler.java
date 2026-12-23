@@ -771,14 +771,15 @@ public class ControllerHandler implements InputManager.InputDeviceListener, UsbD
             }
 
             if (context.vibratorManager == null && context.vibrator == null) {
-                if (GameSirBleRumble.isGameSirController(dev)
+                boolean isGameSirBle = GameSirBleRumble.isGameSirController(dev);
+                if (isGameSirBle
                         || (GameSirBleRumble.isCompanionHidModeController(dev)
                                 && GameSirBleRumble.hasPairedGameSirBleDevice(activityContext))) {
                     context.useGameSirBleRumble = true;
                     if (gameSirBleRumble == null) {
                         gameSirBleRumble = new GameSirBleRumble();
                     }
-                    gameSirBleRumble.connect(activityContext);
+                    gameSirBleRumble.connect(activityContext, isGameSirBle);
                 }
             }
         }

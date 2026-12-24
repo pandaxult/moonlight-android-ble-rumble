@@ -60,11 +60,11 @@ Verified end-to-end on Windows 11 host (`XInput` / raw `DualSense` HID via Vibep
 ## 3. BLE GATT Protocol Reference (GameSir G8+, Firmware v2.12)
 
 ### GATT Service & Characteristics
-| Role | UUID |
-|---|---|
-| Service | `00008650-0000-1000-8000-00805f9b34fb` |
-| Write (`WRITE_TYPE_NO_RESPONSE`) | `0000865f-0000-1000-8000-00805f9b34fb` |
-| Notify (fallback write + CCCD `0x2902`) | `00008655-0000-1000-8000-00805f9b34fb` |
+| Role | UUID | Properties |
+|---|---|---|
+| Service | `00008650-0000-1000-8000-00805f9b34fb` | — |
+| Command Write + Status Notify (`CCCD 0x2902`) | `0000865f-0000-1000-8000-00805f9b34fb` | `0x16` (`READ \| WRITE_NO_RESPONSE \| NOTIFY`) |
+| Handle Data (do not subscribe for GCM replies) | `00008655-0000-1000-8000-00805f9b34fb` | `0x1a` (`READ \| WRITE \| NOTIFY`) |
 
 ### Immediate Rumble Packet (`0x04`, 9 bytes, no checksum)
 ```text
@@ -92,6 +92,7 @@ Every configuration command ends with an **8-bit checksum** equal to the sum of 
 | **Trigger Hair-Trigger / Quick Mode** (`0x21`) | `[33, 1, lt, rt, sum]` | `1` = Quick Mode ON, `2` = OFF. |
 | **Button Layout** (`0x1E`) | `[30, mode, sum]` | `16` = Xbox (`A/B/X/Y`), `4` = Switch (`B/A/Y/X`). |
 | **Back Buttons `L4` / `R4` Mapping** (`0x1F`) | `[31, 1, keyId, to1, to2, sum]` | `keyId`: `1`=L4, `2`=R4. Unmapped: `to1=0, to2=0xFF`. Single key: `to1=code, to2=0`. 2-key combo: `to1=code1, to2=code2` (max 2 simultaneous keys). |
+| **Battery & Basic Info Query** (`0x01 0x01`) | `[0x01, 0x01]` on `0000865f` | Subscribe CCCD `0x2902` on **`0000865f`** (delay ~600 ms after PHY read so Android's GATT queue doesn't drop it). Controller replies on `0000865f` with a 20-byte `0xC9` status frame (`byte[19]`) or 19-byte MAC-prefixed frame (`byte[18]`): `0..100` = discharging %, `101..200` = charging (`val - 100`%), `201` = full (100%), `255` = charging (% unknown). Verified live on `SM-P613` (`v2.12`). |
 
 ---
 

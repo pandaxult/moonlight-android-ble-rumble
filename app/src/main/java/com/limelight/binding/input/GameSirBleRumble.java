@@ -102,18 +102,28 @@ public class GameSirBleRumble {
             UUID.fromString("0000865f-0000-1000-8000-00805f9b34fb");
     private static final UUID CHAR_NOTIFY_UUID =
             UUID.fromString("00008655-0000-1000-8000-00805f9b34fb");
+    private static final UUID CCCD_UUID =
+            UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
+    private static final UUID BATTERY_SERVICE_UUID =
+            UUID.fromString("0000180f-0000-1000-8000-00805f9b34fb");
+    private static final UUID BATTERY_LEVEL_CHAR_UUID =
+            UUID.fromString("00002a19-0000-1000-8000-00805f9b34fb");
 
     private static final long KEEPALIVE_INTERVAL_MS = 180L;
     private static final long MIN_RUMBLE_WRITE_INTERVAL_MS = 33L;
+    private static final long BATTERY_POLL_INTERVAL_MS = 60_000L;
 
     private HandlerThread workerThread;
     private Handler workerHandler;
     private Context appContext;
     private BluetoothGatt gatt;
     private BluetoothGattCharacteristic writeChar;
+    private BluetoothGattCharacteristic notifyChar;
+    private BluetoothGattCharacteristic batteryChar;
     private boolean connecting = false;
     private boolean ready = false;
     private boolean lowLatencyInput = false;
+    private boolean gcmNotifyEnabled = false;
 
     private int targetLeft = 0;
     private int targetRight = 0;
@@ -127,6 +137,32 @@ public class GameSirBleRumble {
     private volatile int negotiatedLatency = -1;
     private volatile int txPhy = -1;
     private volatile int rxPhy = -1;
+    private volatile int batteryLevelPercent = -1;
+    private volatile boolean batteryCharging = false;
+
+    private final Runnable readBatteryRunnable = new Runnable() {
+        @Override
+        @SuppressLint("MissingPermission")
+        public void run() {
+            synchronized (GameSirBleRumble.this) {
+                if (gatt != null && ready) {
+                    if (batteryChar != null) {
+                        try {
+                            gatt.readCharacteristic(batteryChar);
+                        } catch (Throwable t) {
+                            LimeLog.warning("GameSirBleRumble: readCharacteristic(battery) failed: " + t.getMessage());
+                        }
+                    } else if (gcmNotifyEnabled && writeChar != null) {
+                        sendBatteryQueryLocked();
+                    }
+                    if (workerHandler != null) {
+                        workerHandler.removeCallbacks(this);
+                        workerHandler.postDelayed(this, BATTERY_POLL_INTERVAL_MS);
+                    }
+                }
+            }
+        }
+    };
 
     private final Runnable flushRumbleRunnable = new Runnable() {
         @Override
@@ -233,19 +269,115 @@ public class GameSirBleRumble {
                 }
 
                 writeChar = ch;
+                notifyChar = ch;
+                BluetoothGattService batterySvc = g.getService(BATTERY_SERVICE_UUID);
+                batteryChar = (batterySvc != null)
+                        ? batterySvc.getCharacteristic(BATTERY_LEVEL_CHAR_UUID)
+                        : null;
+                gcmNotifyEnabled = false;
                 ready = true;
                 LimeLog.info("GameSirBleRumble: ready on " + g.getDevice().getAddress()
-                        + " char=" + ch.getUuid() + " lowLatency=" + lowLatencyInput);
+                        + " char=" + writeChar.getUuid()
+                        + " stdBattery=" + (batteryChar != null)
+                        + " gcmNotify=" + ((writeChar.getProperties() & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0)
+                        + " lowLatency=" + lowLatencyInput);
 
                 applyLinkParamsLocked(g);
                 if (workerHandler != null) {
                     workerHandler.removeCallbacks(boostLinkRunnable);
                     workerHandler.postDelayed(boostLinkRunnable, 200L);
+                    if (batteryChar != null) {
+                        workerHandler.removeCallbacks(readBatteryRunnable);
+                        workerHandler.postDelayed(readBatteryRunnable, 600L);
+                    } else if (notifyChar != null
+                            && (notifyChar.getProperties() & BluetoothGattCharacteristic.PROPERTY_NOTIFY) != 0) {
+                        workerHandler.postDelayed(() -> {
+                            synchronized (GameSirBleRumble.this) {
+                                if (gatt != null && ready && notifyChar != null && !gcmNotifyEnabled) {
+                                    enableGcmNotifyLocked(gatt, notifyChar);
+                                }
+                            }
+                        }, 600L);
+                    }
                 }
 
                 if (targetLeft > 0 || targetRight > 0) {
                     postFlushNowLocked();
                 }
+            }
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic characteristic, int status) {
+            if (g != gatt || status != BluetoothGatt.GATT_SUCCESS || characteristic == null) {
+                return;
+            }
+            if (BATTERY_LEVEL_CHAR_UUID.equals(characteristic.getUuid())) {
+                byte[] val = characteristic.getValue();
+                if (val != null && val.length >= 1) {
+                    int pct = val[0] & 0xFF;
+                    if (pct <= 100) {
+                        batteryLevelPercent = pct;
+                        LimeLog.info("GameSirBleRumble: BLE battery=" + pct + "%");
+                    }
+                }
+            }
+        }
+
+        @Override
+        public void onCharacteristicRead(BluetoothGatt g, BluetoothGattCharacteristic characteristic, byte[] value, int status) {
+            if (g != gatt || status != BluetoothGatt.GATT_SUCCESS || characteristic == null) {
+                return;
+            }
+            if (BATTERY_LEVEL_CHAR_UUID.equals(characteristic.getUuid()) && value != null && value.length >= 1) {
+                int pct = value[0] & 0xFF;
+                if (pct <= 100) {
+                    batteryLevelPercent = pct;
+                    LimeLog.info("GameSirBleRumble: BLE battery=" + pct + "%");
+                }
+            }
+        }
+
+        @Override
+        public void onDescriptorWrite(BluetoothGatt g, android.bluetooth.BluetoothGattDescriptor descriptor, int status) {
+            synchronized (GameSirBleRumble.this) {
+                if (g != gatt || descriptor == null) {
+                    return;
+                }
+                if (CCCD_UUID.equals(descriptor.getUuid())) {
+                    LimeLog.info("GameSirBleRumble: CCCD write status=" + status);
+                    if (status == BluetoothGatt.GATT_SUCCESS) {
+                        gcmNotifyEnabled = true;
+                        if (workerHandler != null) {
+                            workerHandler.removeCallbacks(readBatteryRunnable);
+                            workerHandler.postDelayed(readBatteryRunnable, 250L);
+                        }
+                    }
+                }
+            }
+        }
+
+        @Override
+        @SuppressWarnings("deprecation")
+        public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic characteristic) {
+            if (g != gatt || characteristic == null) {
+                return;
+            }
+            UUID uuid = characteristic.getUuid();
+            if (CHAR_WRITE_UUID.equals(uuid) || CHAR_NOTIFY_UUID.equals(uuid)) {
+                parseGcmStatusNotification(g, characteristic.getValue());
+            }
+        }
+
+        @Override
+        public void onCharacteristicChanged(BluetoothGatt g, BluetoothGattCharacteristic characteristic, byte[] value) {
+            if (g != gatt || characteristic == null) {
+                return;
+            }
+            UUID uuid = characteristic.getUuid();
+            if (CHAR_WRITE_UUID.equals(uuid) || CHAR_NOTIFY_UUID.equals(uuid)) {
+                parseGcmStatusNotification(g, value);
             }
         }
 
@@ -364,7 +496,95 @@ public class GameSirBleRumble {
         if (txPhy > 0 || rxPhy > 0) {
             sb.append(" | PHY: ").append(phyName(txPhy)).append("/").append(phyName(rxPhy));
         }
+        if (batteryLevelPercent >= 0) {
+            sb.append(" | Battery: ").append(batteryLevelPercent).append("%");
+            if (batteryCharging) {
+                sb.append(" (Charging)");
+            }
+        }
         return sb.toString();
+    }
+
+    public int getBatteryLevelPercent() {
+        return batteryLevelPercent;
+    }
+
+    public boolean isBatteryCharging() {
+        return batteryCharging;
+    }
+
+    @SuppressLint("MissingPermission")
+    private void enableGcmNotifyLocked(BluetoothGatt g, BluetoothGattCharacteristic ch) {
+        try {
+            g.setCharacteristicNotification(ch, true);
+            android.bluetooth.BluetoothGattDescriptor cccd = ch.getDescriptor(CCCD_UUID);
+            if (cccd != null) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    g.writeDescriptor(cccd, android.bluetooth.BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                } else {
+                    cccd.setValue(android.bluetooth.BluetoothGattDescriptor.ENABLE_NOTIFICATION_VALUE);
+                    g.writeDescriptor(cccd);
+                }
+            }
+        } catch (Throwable t) {
+            LimeLog.warning("GameSirBleRumble: enableGcmNotify failed: " + t.getMessage());
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private void sendBatteryQueryLocked() {
+        if (gatt == null || writeChar == null) {
+            return;
+        }
+        byte[] query = new byte[]{0x01, 0x01};
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                gatt.writeCharacteristic(writeChar, query, BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+            } else {
+                writeChar.setWriteType(BluetoothGattCharacteristic.WRITE_TYPE_NO_RESPONSE);
+                writeChar.setValue(query);
+                gatt.writeCharacteristic(writeChar);
+            }
+        } catch (Throwable t) {
+            LimeLog.warning("GameSirBleRumble: sendBatteryQuery failed: " + t.getMessage());
+        }
+    }
+
+    private void parseGcmStatusNotification(BluetoothGatt g, byte[] data) {
+        if (data == null || data.length == 0) {
+            return;
+        }
+        int raw = -1;
+        if (data.length >= 20 && (data[0] & 0xFF) == 0xC9) {
+            raw = data[19] & 0xFF;
+        } else if (data.length == 19 && g != null && g.getDevice() != null) {
+            String devMac = g.getDevice().getAddress();
+            String pktMac = String.format(Locale.US, "%02X:%02X:%02X:%02X:%02X:%02X",
+                    data[0] & 0xFF, data[1] & 0xFF, data[2] & 0xFF,
+                    data[3] & 0xFF, data[4] & 0xFF, data[5] & 0xFF);
+            if (devMac != null && devMac.equalsIgnoreCase(pktMac)) {
+                raw = data[18] & 0xFF;
+            }
+        }
+        if (raw < 0) {
+            return;
+        }
+        if (raw <= 100) {
+            batteryLevelPercent = raw;
+            batteryCharging = false;
+            LimeLog.info("GameSirBleRumble: GCM battery=" + raw + "% (discharging)");
+        } else if (raw <= 200) {
+            batteryLevelPercent = raw - 100;
+            batteryCharging = true;
+            LimeLog.info("GameSirBleRumble: GCM battery=" + (raw - 100) + "% (charging)");
+        } else if (raw == 201) {
+            batteryLevelPercent = 100;
+            batteryCharging = true;
+            LimeLog.info("GameSirBleRumble: GCM battery=100% (full)");
+        } else if (raw == 255) {
+            batteryCharging = true;
+            LimeLog.info("GameSirBleRumble: GCM battery=charging (pct unknown)");
+        }
     }
 
     public static boolean isGameSirController(InputDevice dev) {
@@ -379,7 +599,7 @@ public class GameSirBleRumble {
     }
 
     /**
-     * Detects Classic BT HID modes (PS4 DualShock 4 / Nintendo Switch Pro) where the
+     * Returns true for controllers operating in PS4 or Switch Pro Classic BT HID mode where the
      * GameSir-G8+ BLE GATT companion channel remains available for rumble/config.
      */
     public static boolean isCompanionHidModeController(InputDevice dev) {
@@ -739,11 +959,17 @@ public class GameSirBleRumble {
         removeCallbackLocked(keepaliveRunnable);
         removeCallbackLocked(flushRumbleRunnable);
         removeCallbackLocked(boostLinkRunnable);
+        removeCallbackLocked(readBatteryRunnable);
         connecting = false;
         ready = false;
         rumbleActive = false;
         pendingFlush = false;
         writeChar = null;
+        notifyChar = null;
+        batteryChar = null;
+        gcmNotifyEnabled = false;
+        batteryLevelPercent = -1;
+        batteryCharging = false;
         negotiatedIntervalUnits = -1;
         negotiatedLatency = -1;
         txPhy = -1;
@@ -766,6 +992,7 @@ public class GameSirBleRumble {
         removeCallbackLocked(keepaliveRunnable);
         removeCallbackLocked(flushRumbleRunnable);
         removeCallbackLocked(boostLinkRunnable);
+        removeCallbackLocked(readBatteryRunnable);
         if (ready) {
             sendPacketLocked(0, 0, 0, 0);
         }

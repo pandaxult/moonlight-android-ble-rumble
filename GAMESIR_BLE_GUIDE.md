@@ -36,6 +36,25 @@ Measured via unbuffered `MotionEvent` timestamps (`requestUnbufferedDispatch`) a
 > - **Dispatch rumble asynchronously** on a dedicated `HandlerThread` with deduplication and ~30 Hz coalescing (immediate zero-stop) so rapid game rumble updates never saturate the BLE L2CAP TX window or block input/network threads.
 > - **Keep BLE Companion balanced (`lowLatencyInput=false`) in PS4/Switch mode** so Classic BT HID retains full radio priority, and only request `CONNECTION_PRIORITY_HIGH` when `GameSir-G8+` is the active BLE HOGP gamepad.
 
+### Cross-Device & Transport Matrix (Kernel `4.14` vs. Kernel `6.6` — Live Streaming Benchmarks)
+Verified end-to-end on Windows 11 host (`XInput` / raw `DualSense` HID via Vibepollo + Starwire) across **Bluetooth**, **2.4GHz USB Dongle**, and **Direct Wired USB-C**:
+
+| Device & Kernel | Mode & VID:PID | End-to-End Stick/Trigger Rate | Gyro Rate | Triggers (`0–255`) | RGB LED | Rumble Path |
+|---|---|---:|---:|:---:|:---:|:---|
+| **Galaxy S25 (`6.6.127`)** | **BT — PS4** (`054c:05c4`, no BLE) | **127.8 Hz** (`med 5.46 ms`) | `54.7 Hz` | ✅ | ✅ Native | ✅ **Native kernel** (`CONFIG_PLAYSTATION_FF=y`) |
+| **Galaxy S25 (`6.6.127`)** | **Dongle — PS4** (`054c:09cc`) | **109.6 Hz** (`med 9.02 ms`) | **`120.2 Hz`** | ✅ | ❌ | ✅ **Native kernel** (`CONFIG_SONY_FF=y`) |
+| **Galaxy S25 (`6.6.127`)** | **Dongle — Xbox** (`3537:103e`) | **110.9 Hz** (`med 8.29 ms`) | ❌ | ✅ | ❌ | ❌ (`CONFIG_JOYSTICK_XPAD_FF` not set) |
+| **Tab S6 Lite (`4.14.190`)** | **Wired — PS4** (`054c:09cc`) + BLE | **122.1 Hz** (`med 5.03 ms`) | `67.1 Hz` | ✅ | ❌ | ✅ **BLE Companion** *(if BT paired/awake)* |
+| **Tab S6 Lite (`4.14.190`)** | **BT — PS4** (`054c:05c4`) + BLE | **99.3 Hz** (`med 8.70 ms`) | `61.4 Hz` | ✅ | ✅ Native | ✅ **BLE Companion** (zero Shizuku) |
+| **Tab S6 Lite (`4.14.190`)** | **BT — Switch Pro** (`057e:2009`) + BLE | **80.8 Hz** (`med 11.30 ms`) | ❌ | ❌ Digital | ❌ | ✅ **BLE Companion** (zero Shizuku) |
+| **Tab S6 Lite (`4.14.190`)** | **Dongle — PS4** (`054c:09cc`) | *(raw `216 Hz`)* | ✅ | ✅ | ❌ | ❌ *(no kernel FF, no BLE in dongle mode)* |
+| **Tab S6 Lite (`4.14.190`)** | **Dongle/Wired — Xbox** (`3537:103e`/`1014`) | — | — | — | — | Needs `0x3537` in `Xbox360Controller.SUPPORTED_VENDORS` *(already present in `ClassicOldSong/moonlight-android`)* |
+
+**Key findings from comparing `4.14` vs. `6.6`:**
+- Even on modern **Android / Linux `6.6` kernels** (`SM-S931B`), Samsung ships **`CONFIG_SONY_FF=y` + `CONFIG_PLAYSTATION_FF=y`** (making BT & Dongle PS4 rumble 100% native — `ControllerHandler` automatically skips BLE/Shizuku when `hasVibrator()` is true), **but still leaves `# CONFIG_NINTENDO_FF is not set` and `# CONFIG_JOYSTICK_XPAD_FF is not set`**, so Switch Pro still relies on BLE companion rumble on modern Samsung devices too.
+- On Android streaming, UI-thread `MotionEvent` batching caps stick/trigger updates around **~100–128 Hz** across all fast modes (even when the 2.4GHz dongle polls at 240–861 Hz natively on Linux), whereas `SensorManager` gyro bypasses UI VSync (allowing **120.2 Hz** gyro on S25 Dongle PS4).
+- **2.4GHz Dongle mode turns off the G8+ BLE radio**, so BLE companion rumble is unavailable in Dongle mode (`status=133`); on older kernels without `CONFIG_SONY_FF`, **BT PS4 (Blue LED) + BLE Companion** remains the best all-round wireless mode.
+
 ---
 
 ## 3. BLE GATT Protocol Reference (GameSir G8+, Firmware v2.12)
